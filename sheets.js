@@ -413,16 +413,18 @@ async function getRecentListings(days = 7) {
 
         // 過濾過去 N 天的物件
         const recentListings = values.slice(1).filter(row => {
-            const crawlTimeStr = row[9] || ''; // 索引變為 9
-            // 嘗試解析日期
-            try {
-                const datePart = crawlTimeStr.split(' ')[0];
-                const date = new Date(datePart);
-                return date >= pastDate;
-            } catch (e) {
-                return false;
-            }
+            const crawlTimeStr = String(row[9] || ''); // 爬取時間欄位 (J 欄)
+            // 用正則直接抓出「年/月/日」，完全不管後面夾的是什麼空白或上午/下午。
+            // (Node 18.13+ 的 toLocaleString 會用窄空格 U+2009，一般 split(' ') 會失效 → Invalid Date)
+            const m = crawlTimeStr.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+            if (!m) return false;
+            const date = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+            if (isNaN(date.getTime())) return false;
+            return date >= pastDate;
         });
+
+        // 除錯用：一眼看出是「Sheets 本來就沒資料」還是「被日期篩掉」
+        console.log(`📅 getRecentListings：Sheets 共 ${values.length - 1} 筆，過去 ${days} 天內 ${recentListings.length} 筆`);
 
         return recentListings.map(row => {
             // 解析租金 (支援 NT$X,XXX 格式)
@@ -565,10 +567,13 @@ async function getWeeklyNewListings() {
 
         // 過濾 7 天內的物件
         const weeklyListings = values.slice(1).filter(row => {
-            const crawlTimeStr = row[8] || ''; // 2024/1/20 上午 11:32:00
-            // 簡單處理日期格式 (假設是 locale string)
-            // 如果格式不一致可能會需要更強的解析
-            const crawlTime = new Date(crawlTimeStr);
+            // 修正 1：爬取時間在 J 欄 = row[9]，不是 row[8]（row[8] 其實是「圖片」欄位）
+            // 修正 2：用正則抓年月日，避開窄空格 U+2009 造成的 Invalid Date
+            const crawlTimeStr = String(row[9] || ''); // 例如 2026/7/6 下午1:53:10
+            const m = crawlTimeStr.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+            if (!m) return false;
+            const crawlTime = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+            if (isNaN(crawlTime.getTime())) return false;
             return crawlTime >= oneWeekAgo;
         });
 
