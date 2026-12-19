@@ -7,7 +7,6 @@
         "start": "node server.js",
         "dev": "node server.js",
         "build": "echo 'Build complete'",
-        "postinstall": "npx playwright install chromium",
         "test-scraper": "node test-scraper.js",
         "test-line": "node test-line.js"
     },
@@ -18,9 +17,10 @@
         "googleapis": "^130.0.0",
         "node-cron": "^3.0.3",
         "p-limit": "^3.1.0",
-        "playwright": "^1.40.0"
+        "axios": "^1.7.9",
+        "cheerio": "^1.0.0"
     },
     "engines": {
-        "node": ">=18.0.0"
+        "node": ">=20"
     }
 }
