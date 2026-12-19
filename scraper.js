@@ -1,46 +1,40 @@
 /**
- * 591 租屋網爬蟲模組
- * 使用 Playwright 爬取動態載入的租屋資訊
+ * 591 租屋爬蟲（輕量版：axios + cheerio，不需要瀏覽器）
+ * 2026/12 改寫：591 列表頁為伺服器端渲染，直接解析 HTML 即可，
+ * 記憶體從 Playwright 的數百 MB 降到數十 MB。
  */
 
-const { chromium } = require('playwright');
-const { execSync } = require('child_process');
+const axios = require('axios');
+const cheerio = require('cheerio');
 const pLimit = require('p-limit');
 
-// 限制並發數 (避免 Render 記憶體爆掉)
-// Free Tier 建議設定為 1，付費版可設為 2-3 (現在設定為 1 為了穩定，若 Render 有 1G RAM 可改為 2)
-// 為了避免 10+ 人同時排隊太久，這裡嘗試設為 1，但優化 scrape591 流程
+// 同一時間只跑一個爬蟲任務，避免排程與手動「搜尋」撞在一起
 const limit = pLimit(1);
 
-// 確保 Playwright 瀏覽器已安裝
-async function ensureBrowserInstalled() {
-    try {
-        // 嘗試取得瀏覽器路徑
-        const browserPath = chromium.executablePath();
-        const fs = require('fs');
-        if (fs.existsSync(browserPath)) {
-            console.log('✅ Chromium 瀏覽器已就緒');
-            return true;
-        }
-    } catch (e) {
-        // 瀏覽器不存在
+const HTTP = axios.create({
+    timeout: 30000,
+    headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+        'Referer': 'https://rent.591.com.tw/'
     }
+});
 
-    console.log('📦 正在安裝 Chromium 瀏覽器...');
-    try {
-        execSync('npx playwright install chromium', {
-            stdio: 'inherit',
-            timeout: 300000 // 5 分鐘超時
-        });
-        console.log('✅ Chromium 安裝完成');
-        return true;
-    } catch (error) {
-        console.error('❌ Chromium 安裝失敗:', error.message);
-        return false;
+async function fetchHtml(url, retries = 2) {
+    let lastErr;
+    for (let i = 0; i <= retries; i++) {
+        try {
+            const res = await HTTP.get(url);
+            return res.data;
+        } catch (e) {
+            lastErr = e;
+            await new Promise(r => setTimeout(r, 3000 * (i + 1)));
+        }
     }
+    throw lastErr;
 }
 
-// 搜尋設定
 const SEARCH_CONFIG = {
     baseUrl: 'https://rent.591.com.tw/list',
     // 地區代碼
@@ -48,54 +42,21 @@ const SEARCH_CONFIG = {
         taipei: 1,
         newTaipei: 3
     },
-    // 行政區代碼 (Section IDs)
-    sections: {
-        // 台北市 (Region 1)
-        '中正區': 1, '中正': 1,
-        '大同區': 2, '大同': 2,
-        '中山區': 3, '中山': 3,
-        '松山區': 4, '松山': 4,
-        '大安區': 5, '大安': 5,
-        '萬華區': 6, '萬華': 6,
-        '信義區': 7, '信義': 7,
-        '士林區': 8, '士林': 8,
-        '北投區': 9, '北投': 9,
-        '內湖區': 10, '內湖': 10,
-        '南港區': 11, '南港': 11,
-        '文山區': 12, '文山': 12,
-
-        // 新北市 (Region 3)
-        // 新北市 (Region 3) - 2024 Verified
-        '板橋區': 26, '板橋': 26,
-        '三重區': 43, '三重': 43,
-        '中和區': 38, '中和': 38,
-        '永和區': 37, '永和': 37,
-        '新莊區': 44, '新莊': 44,
-        '新店區': 34, '新店': 34,
-        '淡水區': 50, '淡水': 50,
-        '土城區': 39, '土城': 39,
-        '蘆洲區': 47, '蘆洲': 47,
-        '汐止區': 27, '汐止': 27,
-        '樹林區': 41, '樹林': 41,
-        '鶯歌區': 42, '鶯歌': 42,
-        '三峽區': 40, '三峽': 40,
-        '林口區': 46, '林口': 46,
-        '五股區': 48, '五股': 48,
-        '泰山區': 45, '泰山': 45,
-        '八里區': 49, '八里': 49,
-        '瑞芳區': 30, '瑞芳': 30,
-        '深坑區': 28, '深坑': 28,
-        '石碇區': 29, '石碇': 29,
-        '坪林區': 35, '坪林': 35,
-        '平溪區': 31, '平溪': 31,
-        '雙溪區': 32, '雙溪': 32,
-        '貢寮區': 33, '貢寮': 33,
-        '金山區': 53, '金山': 53,
-        '萬里區': 54, '萬里': 54,
-        '烏來區': 36, '烏來': 36,
-        '三芝區': 51, '三芝': 51,
-        '石門區': 52, '石門': 52
-    },
+    // 行政區代碼 (Section IDs)，同時支援「中山區」與「中山」兩種寫法
+    sections: (() => {
+        const map = {
+            '中正': 1, '大同': 2, '中山': 3, '松山': 4, '大安': 5, '萬華': 6,
+            '信義': 7, '士林': 8, '北投': 9, '內湖': 10, '南港': 11, '文山': 12,
+            '板橋': 26, '汐止': 27, '深坑': 28, '石碇': 29, '瑞芳': 30, '平溪': 31,
+            '雙溪': 32, '貢寮': 33, '新店': 34, '坪林': 35, '烏來': 36, '永和': 37,
+            '中和': 38, '土城': 39, '三峽': 40, '樹林': 41, '鶯歌': 42, '三重': 43,
+            '新莊': 44, '泰山': 45, '林口': 46, '蘆洲': 47, '五股': 48, '八里': 49,
+            '淡水': 50, '三芝': 51, '石門': 52, '金山': 53, '萬里': 54
+        };
+        const out = {};
+        for (const [k, v] of Object.entries(map)) { out[k + '區'] = v; out[k] = v; }
+        return out;
+    })(),
     filters: {
         nearSubway: 'near_subway',
         canCook: 'cook'
@@ -113,178 +74,88 @@ function buildSearchUrl(region, section, minRent, maxRent, keywords = '') {
         price: `${minRent}_${maxRent}`,
         other: `${SEARCH_CONFIG.filters.nearSubway},${SEARCH_CONFIG.filters.canCook}`
     });
-
-    if (section) {
-        params.append('section', section.toString());
-    }
-
-    if (keywords) {
-        params.append('keywords', keywords);
-    }
-
+    if (section) params.append('section', section.toString());
+    if (keywords) params.append('keywords', keywords);
     return `${SEARCH_CONFIG.baseUrl}?${params.toString()}`;
 }
 
 /**
- * 爬取單一地區的租屋列表
+ * 從列表頁 HTML 解析物件（獨立出來方便用 dump 檔離線測試）
  */
-async function scrapeRegion(page, region, section, minRent, maxRent) {
-    const url = buildSearchUrl(region, section, minRent, maxRent, '乾濕分離');
-    console.log(`📍 爬取: ${url}`);
+function parseListingsHtml(html) {
+    const $ = cheerio.load(html);
+    const results = [];
 
-    try {
-        await page.goto(url, { waitUntil: 'networkidle', timeout: 60000 });
+    $('.item[data-id]').each((index, el) => {
+        const item = $(el);
+        const id = item.attr('data-id');
+        const titleEl = item.find('.item-info-title a').first();
+        const title = titleEl.text().trim();
+        const price = parseInt(item.find('.item-info-price strong').first().text().replace(/[^\d]/g, ''), 10) || 0;
 
-        // 等待列表載入
-        await page.waitForSelector('.item', { timeout: 30000 });
+        let address = '', subway = '', layout = '';
+        item.find('.item-info-txt').each((i, t) => {
+            const text = $(t).text().replace(/\s+/g, ' ').trim();
+            if (!layout && /房|坪|樓|F\//.test(text) && !text.includes('瀏覽')) layout = text;
+            else if (!subway && /公尺|捷運|站/.test(text)) subway = text;
+            else if (!address && /區-|路|街/.test(text)) address = text;
+        });
 
-        // 額外等待確保動態內容載入完成
-        await page.waitForTimeout(2000);
+        const tags = item.find('.item-info-tag span, .item-tag span, .tag')
+            .map((i, t) => $(t).text().trim()).get().filter(Boolean);
 
-        // 滾動頁面以載入更多內容
-        await autoScroll(page);
+        const images = [];
+        item.find('img').each((i, img) => {
+            const src = $(img).attr('data-src') || $(img).attr('src') || '';
+            if (src.startsWith('http') && !src.includes('placeholder') && !/\.gif/i.test(src) && !images.includes(src)) {
+                images.push(src);
+            }
+        });
 
-        // 提取物件資訊
-        const listings = await page.evaluate(() => {
-            const items = document.querySelectorAll('.item');
-            const results = [];
-
-            items.forEach((item, index) => {
-                try {
-                    // 標題和連結
-                    const titleEl = item.querySelector('.item-info-title a, .link.v-middle');
-                    const title = titleEl?.textContent?.trim() || '';
-                    const href = titleEl?.getAttribute('href') || '';
-                    const id = href.match(/\/(\d+)/)?.[1] || `unknown-${index}`;
-
-                    // 價格
-                    const priceEl = item.querySelector('.item-info-price strong');
-                    let priceText = priceEl?.textContent?.trim() || '';
-                    const price = parseInt(priceText.replace(/[,元\/月]/g, '')) || 0;
-
-                    // 地址和其他資訊從 item-info-txt 提取
-                    const infoTxts = item.querySelectorAll('.item-info-txt');
-                    let address = '';
-                    let subway = '';
-                    let layout = '';
-
-                    infoTxts.forEach(txt => {
-                        const text = txt.textContent?.trim() || '';
-                        if (text.includes('區-') || text.includes('路') || text.includes('街')) {
-                            address = text;
-                        } else if (text.includes('公尺') || text.includes('捷運') || text.includes('站')) {
-                            subway = text;
-                        } else if (text.includes('房') || text.includes('坪') || text.includes('樓')) {
-                            layout = text;
-                        }
-                    });
-
-                    // 標籤
-                    const tags = [];
-                    item.querySelectorAll('.item-tag span, .tag').forEach(tag => {
-                        tags.push(tag.textContent?.trim());
-                    });
-
-                    // 圖片 (抓取多張)
-                    const images = [];
-                    item.querySelectorAll('img').forEach(img => {
-                        const src = img.src;
-                        if (src && !src.includes('placeholder') && !images.includes(src)) {
-                            images.push(src);
-                        }
-                    });
-                    const image = images[0] || ''; // 保留單張圖片相容性
-
-                    if (title && price > 0) {
-                        results.push({
-                            id,
-                            title,
-                            price,
-                            address,
-                            layout,
-                            tags,
-                            subway,
-                            image,
-                            images, // 新增多張圖片陣列
-                            url: `https://rent.591.com.tw/${id}`
-                        });
-                    }
-                } catch (e) {
-                    console.error('解析錯誤:', e);
-                }
+        if (id && title && price > 0) {
+            results.push({
+                id, title, price, address, layout, tags, subway,
+                image: images[0] || '',
+                images,
+                url: `https://rent.591.com.tw/${id}`
             });
-
-            return results;
-        });
-
-        return listings;
-    } catch (e) {
-        console.log(`⚠️ 該區域目前無物件或讀取超時 (${url})`);
-        return [];
-    }
-}
-
-/**
- * 自動滾動頁面以載入更多內容
- */
-async function autoScroll(page) {
-    await page.evaluate(async () => {
-        await new Promise((resolve) => {
-            let totalHeight = 0;
-            const distance = 500;
-            const timer = setInterval(() => {
-                const scrollHeight = document.body.scrollHeight;
-                window.scrollBy(0, distance);
-                totalHeight += distance;
-
-                if (totalHeight >= scrollHeight - window.innerHeight || totalHeight > 3000) {
-                    clearInterval(timer);
-                    resolve();
-                }
-            }, 200);
-        });
+        }
     });
 
-    // 等待新內容載入
-    await page.waitForTimeout(1000);
+    return results;
 }
 
 /**
- * 取得物件詳細資訊
+ * 爬取單一地區的租屋列表
+ * 注意：失敗時會「丟出錯誤」，不再默默回傳空陣列，
+ * 這樣「沒有物件」和「爬蟲壞了」才分得出來。
  */
-async function getListingDetails(page, url) {
+async function scrapeRegion(region, section, minRent, maxRent) {
+    const url = buildSearchUrl(region, section, minRent, maxRent, '乾濕分離');
+    const html = await fetchHtml(url);
+    const listings = parseListingsHtml(html);
+    // 頁面完全沒有物件容器 → 可能被擋或改版
+    if (listings.length === 0 && !html.includes('item-info') && !html.includes('empty')) {
+        throw new Error('頁面結構異常（可能被擋或 591 改版）');
+    }
+    return listings;
+}
+
+/**
+ * 取得物件詳細資訊（保留介面相容，第一個參數已不使用）
+ */
+async function getListingDetails(_page, url) {
     try {
-        await page.goto(url, { waitUntil: 'networkidle', timeout: 30000 });
-
-        const details = await page.evaluate(() => {
-            // 設備列表
-            const equipments = [];
-            document.querySelectorAll('.service-list-item, .facility span, .icon-item').forEach(el => {
-                const text = el.textContent?.trim();
-                if (text) equipments.push(text);
-            });
-
-            // 屋主說明（檢查乾濕分離）
-            const descEl = document.querySelector('.house-intro, .description, .info-content');
-            const description = descEl?.textContent?.trim() || '';
-
-            // 是否有乾濕分離
-            const hasDryWetSeparation = description.includes('乾濕分離') ||
-                equipments.some(e => e.includes('乾濕分離'));
-
-            // 捷運距離
-            const subwayInfo = document.querySelector('.traffic-info, .metro-info, .subway-distance');
-            const subwayDistance = subwayInfo?.textContent?.trim() || '';
-
-            return {
-                equipments,
-                description: description.substring(0, 500),
-                hasDryWetSeparation,
-                subwayDistance
-            };
-        });
-
-        return details;
+        const $ = cheerio.load(await fetchHtml(url));
+        const equipments = $('.service-list-item, .facility span, .icon-item')
+            .map((i, el) => $(el).text().trim()).get().filter(Boolean);
+        const description = $('.house-intro, .description, .info-content').first().text().trim();
+        return {
+            equipments,
+            description: description.substring(0, 500),
+            hasDryWetSeparation: description.includes('乾濕分離') || equipments.some(e => e.includes('乾濕分離')),
+            subwayDistance: $('.traffic-info, .metro-info, .subway-distance').first().text().trim()
+        };
     } catch (e) {
         console.error(`取得詳情失敗: ${url}`, e.message);
         return null;
@@ -292,10 +163,7 @@ async function getListingDetails(page, url) {
 }
 
 /**
- * 主要爬蟲函數
- */
-/**
- * 實際執行爬蟲的核心函數 (不直接導出)
+ * 主要爬蟲函數（回傳格式與舊版相同：{ listings, logs }，另外多了 stats）
  */
 async function scrape591Core(options = {}) {
     const {
@@ -311,279 +179,90 @@ async function scrape591Core(options = {}) {
         onProgress = null
     } = options;
 
-    console.log('🚀 開始爬取 591 租屋網...');
-    // ... (rest of the function is the same, just renamed) ...
-    // Since I cannot match the whole function body easily to rename it, 
-    // I will use a wrapper approach where I change the export and the function name in one go if possible,
-    // OR I just change the function definition line and the export line.
-
+    console.log('🚀 開始爬取 591 租屋網（輕量版）...');
     if (onProgress) onProgress('🚀 爬蟲啟動中...');
-
     console.log(`📊 條件: 租金 ${minRent}-${maxRent} 元`);
     console.log(`📍 目標區域: ${targets.map(t => t.name).join(', ')}`);
 
-    // 確保瀏覽器已安裝
-    await ensureBrowserInstalled();
-
-    const browser = await chromium.launch({
-        headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
-
-    const context = await browser.newContext({
-        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        viewport: { width: 1920, height: 1080 }
-    });
-
-    const page = await context.newPage();
     let allListings = [];
     const executionLogs = [];
+    const stats = { regions: targets.length, failed: 0, scanned: 0 };
 
-    try {
-        // 遍歷每個目標區域
-        for (const target of targets) {
-            // 建構搜尋網址僅供 Log 使用 (實際爬取由 scrapeRegion 內部呼叫 buildSearchUrl)
-            const logUrl = buildSearchUrl(target.region, target.section, minRent, maxRent, '乾濕分離');
-            console.log(`\n🏙️ 正在爬取: ${target.name}`);
-            console.log(`📍 URL: ${logUrl}`);
+    for (const target of targets) {
+        const logUrl = buildSearchUrl(target.region, target.section, minRent, maxRent, '乾濕分離');
+        let logEntry = `🏙️ 正在爬取: ${target.name}\n📍 ${logUrl}`;
+        if (onProgress) onProgress(`🏙️ 正在爬取: ${target.name}...`);
 
-            // 記錄 Log
-            let logEntry = `🏙️ 正在爬取: ${target.name}\n📍 ${logUrl}`;
-
-            // 即時通知：開始爬取該區
-            if (onProgress) onProgress(`🏙️ 正在爬取: ${target.name}...`);
-
-            const listings = await scrapeRegion(page, target.region, target.section, minRent, maxRent);
-            console.log(`   找到 ${listings.length} 間物件`);
-
-            // 即時通知：該區結果
-            if (onProgress) onProgress(`✅ ${target.name} - 找到 ${listings.length} 間物件`);
-
-            // 新增結果 Log
-            logEntry += `\n   找到 ${listings.length} 間物件`;
-            executionLogs.push(logEntry);
-
-            // 為每個物件添加地區標記
-            listings.forEach(l => {
-                l.region = target.name;
-            });
-
+        try {
+            const listings = await scrapeRegion(target.region, target.section, minRent, maxRent);
+            listings.forEach(l => { l.region = target.name; });
             allListings = allListings.concat(listings);
-
-            // 避免過快請求
-            await new Promise(r => setTimeout(r, 2000));
+            stats.scanned += listings.length;
+            console.log(`   ${target.name} 找到 ${listings.length} 間`);
+            logEntry += `\n   找到 ${listings.length} 間物件`;
+            if (onProgress) onProgress(`✅ ${target.name} - 找到 ${listings.length} 間物件`);
+        } catch (e) {
+            stats.failed++;
+            console.error(`❌ ${target.name} 爬取失敗: ${e.message}`);
+            logEntry += `\n   ❌ 爬取失敗: ${e.message}`;
+            if (onProgress) onProgress(`⚠️ ${target.name} 爬取失敗`);
         }
-
-        // 去除重複 (如果有的話)
-        const uniqueListings = [];
-        const seenIds = new Set();
-        for (const item of allListings) {
-            if (!seenIds.has(item.id)) {
-                seenIds.add(item.id);
-                uniqueListings.push(item);
-            }
-        }
-        allListings = uniqueListings;
-
-        // 依時間排序 (通常 ID 越大越新，或照爬取順序)
-        // 591 預設已排序，這裡保留順序即可
-
-        // 限制結果數量
-        if (allListings.length > maxResults) {
-            allListings = allListings.slice(0, maxResults);
-        }
-
-        console.log(`\n✅ 總共找到 ${allListings.length} 間符合條件的物件`);
-
-        executionLogs.push(`✅ 總共找到 ${allListings.length} 間符合條件的物件`);
-
-    } catch (error) {
-        console.error('❌ 爬蟲錯誤:', error);
-        executionLogs.push(`❌ 爬蟲錯誤: ${error.message}`);
-    } finally {
-        await browser.close();
+        executionLogs.push(logEntry);
+        await new Promise(r => setTimeout(r, 2000)); // 避免請求過快
     }
 
-    return { listings: allListings, logs: executionLogs };
+    // 去除重複
+    const seen = new Set();
+    allListings = allListings.filter(l => (seen.has(l.id) ? false : seen.add(l.id)));
+    if (allListings.length > maxResults) allListings = allListings.slice(0, maxResults);
+
+    if (stats.failed === stats.regions) {
+        executionLogs.push('🚨 所有地區都爬取失敗，請檢查 591 是否改版或被擋');
+    }
+    console.log(`✅ 總共找到 ${allListings.length} 間符合條件的物件（失敗地區 ${stats.failed}/${stats.regions}）`);
+    executionLogs.push(`✅ 總共找到 ${allListings.length} 間符合條件的物件`);
+
+    return { listings: allListings, logs: executionLogs, stats };
 }
 
-/**
- * 導出被併發限制保護的爬蟲函數
- */
 const scrape591 = (options) => limit(() => scrape591Core(options));
 
 /**
- * 取得物件聯絡資訊
- * @param {string} listingId - 591 物件 ID
- * @returns {Promise<{phone: string, line: string, landlordName: string}>}
+ * 取得物件聯絡資訊（靜態 HTML 版本；電話若需點擊才顯示，可能抓不到，會回傳空字串）
  */
 async function getContactInfo(listingId) {
     const url = `https://rent.591.com.tw/${listingId}`;
     console.log(`📞 正在抓取聯絡資訊: ${url}`);
-
-    await ensureBrowserInstalled();
-
-    const browser = await chromium.launch({
-        headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
-
     try {
-        const context = await browser.newContext({
-            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            viewport: { width: 1920, height: 1080 }
+        const $ = cheerio.load(await fetchHtml(url));
+        const pageText = $('body').text().replace(/\s+/g, ' ');
+
+        let phone = '';
+        $('a[href^="tel:"], .phone button span span, [data-gtm-behavior="call"] span span, .phone-number, .phone-txt').each((i, el) => {
+            if (phone) return;
+            const t = ($(el).attr('href') || '').replace('tel:', '') || $(el).text();
+            const clean = t.replace(/\s/g, '');
+            if (/^0\d{2,3}-?\d{3,4}-?\d{3,4}(轉\d+)?$/.test(clean)) phone = clean;
         });
 
-        const page = await context.newPage();
-        await page.goto(url, { waitUntil: 'networkidle', timeout: 60000 });
+        let line = '';
+        const lineBtn = $('.line-button, [data-gtm-behavior="line_friend"], .line-id').first();
+        if (lineBtn.length) line = lineBtn.text().includes('LINE聯絡') ? '有LINE聯絡' : lineBtn.text().trim();
+        const lineMatch = pageText.match(/LINE\s*[:：]\s*(\S+)/i);
+        if (lineMatch) line = lineMatch[1];
 
-        // 等待頁面載入
-        await page.waitForTimeout(2000);
+        const landlordMatch = pageText.match(/(仲介|屋主|房東)\s*[:：]\s*([^\s(<]+)/);
+        const landlordName = landlordMatch ? landlordMatch[2] : '';
 
-        // 嘗試點擊「顯示電話」按鈕 (如果有)
-        try {
-            const showPhoneBtn = await page.$('.phone-show, .show-phone, [data-phone], button:has-text("電話")');
-            if (showPhoneBtn) {
-                await showPhoneBtn.click();
-                await page.waitForTimeout(1000);
-            }
-        } catch (e) {
-            // 按鈕可能不存在，繼續
-        }
+        const title = $('h1').first().text().trim();
+        const address = $('.address, .house-address, .detail-address').first().text().trim();
 
-        // 抓取聯絡資訊
-        const contactInfo = await page.evaluate(() => {
-            let phone = '';
-            let line = '';
-            let landlordName = '';
-
-            // 電話號碼 - 591 新版結構: .t5-button span span 或 data-gtm-behavior="call"
-            const phoneSelectors = [
-                '.phone button span span',
-                '.t5-button[data-gtm-behavior="call"] span span',
-                '[data-gtm-behavior="call"] span span',
-                '.phone-number',
-                '.landlord-phone',
-                '.contact-phone',
-                '[data-phone]',
-                '.phone-txt',
-                '.info-host-word a[href^="tel:"]'
-            ];
-            for (const sel of phoneSelectors) {
-                const els = document.querySelectorAll(sel);
-                for (const el of els) {
-                    const text = el.textContent?.trim() || el.getAttribute('href')?.replace('tel:', '') || '';
-                    // 匹配電話格式 (包含轉分機)
-                    if (text && /^0\d{2,3}[-\s]?\d{3,4}[-\s]?\d{3,4}(轉\d+)?$/.test(text.replace(/\s/g, ''))) {
-                        phone = text;
-                        break;
-                    }
-                }
-                if (phone) break;
-            }
-
-            // LINE ID - 591 新版結構: data-gtm-behavior="line_friend"
-            const lineSelectors = [
-                '.line-button',
-                '[data-gtm-behavior="line_friend"]',
-                '.line-id',
-                '.contact-line',
-                '[data-line]'
-            ];
-            for (const sel of lineSelectors) {
-                const el = document.querySelector(sel);
-                if (el) {
-                    // 如果是 LINE 按鈕，只記錄「有 LINE 聯絡」
-                    if (el.textContent?.includes('LINE聯絡')) {
-                        line = '有LINE聯絡';
-                    } else {
-                        line = el.textContent?.trim() || '';
-                    }
-                    break;
-                }
-            }
-            // 也檢查頁面文字中是否有 LINE ID
-            if (!line || line === '有LINE聯絡') {
-                const pageText = document.body.innerText || '';
-                const lineMatch = pageText.match(/LINE\s*[:：]\s*(\S+)/i);
-                if (lineMatch) {
-                    line = lineMatch[1];
-                }
-            }
-
-            // 房東/仲介姓名 - 591 新版結構: 包含「仲介:」或「屋主:」的 span
-            const pageText = document.body.innerText || '';
-            const landlordMatch = pageText.match(/(仲介|屋主|房東)\s*[:：]\s*([^\s(<]+)/);
-            if (landlordMatch) {
-                landlordName = landlordMatch[2];
-            }
-            // 備用選擇器
-            if (!landlordName) {
-                const nameSelectors = [
-                    '.landlord-name',
-                    '.host-name',
-                    '.info-host-label',
-                    '.econ-name'
-                ];
-                for (const sel of nameSelectors) {
-                    const el = document.querySelector(sel);
-                    if (el) {
-                        landlordName = el.textContent?.trim().replace(/^(仲介|屋主|房東)\s*[:：]\s*/, '') || '';
-                        if (landlordName) break;
-                    }
-                }
-            }
-
-            // 物件標題
-            let title = '';
-            const titleSelectors = [
-                'h1.title',
-                '.house-title',
-                '.detail-title',
-                'h1'
-            ];
-            for (const sel of titleSelectors) {
-                const el = document.querySelector(sel);
-                if (el) {
-                    title = el.textContent?.trim() || '';
-                    if (title) break;
-                }
-            }
-
-            // 物件地址
-            let address = '';
-            const addressSelectors = [
-                '.address',
-                '.house-address',
-                '.detail-address',
-                '.info-address'
-            ];
-            for (const sel of addressSelectors) {
-                const el = document.querySelector(sel);
-                if (el) {
-                    address = el.textContent?.trim() || '';
-                    if (address) break;
-                }
-            }
-            // 也嘗試從麵包屑或其他區域提取地址
-            if (!address) {
-                const breadcrumb = document.querySelector('.breadcrumb, .region-info');
-                if (breadcrumb) {
-                    address = breadcrumb.textContent?.trim().replace(/\s+/g, ' ') || '';
-                }
-            }
-
-            return { phone, line, landlordName, title, address };
-        });
-
-        console.log(`✅ 聯絡資訊: ${JSON.stringify(contactInfo)}`);
-        return contactInfo;
-
+        const info = { phone, line, landlordName, title, address };
+        console.log(`✅ 聯絡資訊: ${JSON.stringify(info)}`);
+        return info;
     } catch (error) {
         console.error('❌ 抓取聯絡資訊失敗:', error.message);
         return { phone: '', line: '', landlordName: '' };
-    } finally {
-        await browser.close();
     }
 }
 
@@ -592,5 +271,6 @@ module.exports = {
     buildSearchUrl,
     getListingDetails,
     getContactInfo,
+    parseListingsHtml,
     SEARCH_CONFIG
 };
