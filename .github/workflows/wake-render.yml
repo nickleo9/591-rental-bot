@@ -1,0 +1,24 @@
+# 叫醒 Render 免費主機，讓排程能準時執行
+# Render 免費方案閒置 15 分鐘會睡著，睡著時 node-cron 不會觸發。
+# 每天 10:20（台北）開始每 4 分鐘叫一次，持續約 70 分鐘，涵蓋 11:00 每日爬蟲；
+# 週一 11:50 再叫一次，涵蓋 12:30 週報。其他時間讓它睡，省免費時數。
+name: Wake Render for schedules
+
+on:
+  schedule:
+    - cron: '20 2 * * *'   # 每天 10:20 台北時間
+    - cron: '50 3 * * 1'   # 週一 11:50 台北時間
+  workflow_dispatch:
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - name: Ping every 4 minutes
+        run: |
+          for i in $(seq 1 18); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 90 https://five91-rental-bot591-rental-bot.onrender.com/health || echo "000")
+            echo "$(date -u '+%H:%M:%S') UTC -> $code"
+            sleep 240
+          done
